@@ -289,6 +289,7 @@
         const MONTH_NAMES = ['一月','二月','三月','四月','五月','六月','七月','八月','九月','十月','十一月','十二月'];
         const STATUS_MAP = {
             running:         { text: '运行中',   txtCls: 'text-2xl font-bold text-emerald-500', dotCls: 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse mt-0.5', active: true },
+            stalled:         { text: '等待数据', txtCls: 'text-2xl font-bold text-amber-500',   dotCls: 'w-2 h-2 rounded-full bg-amber-500 animate-pulse mt-0.5',   active: true },
             sleeping:        { text: '休息中',   txtCls: 'text-2xl font-bold text-blue-400',    dotCls: 'w-2 h-2 rounded-full bg-blue-400 animate-pulse mt-0.5',    active: true },
             quota_reached:   { text: '已达限额', txtCls: 'text-2xl font-bold text-amber-500',   dotCls: 'w-2 h-2 rounded-full bg-amber-500 mt-0.5',                 active: true },
             out_of_schedule: { text: '未到时间', txtCls: 'text-2xl font-bold text-slate-400',   dotCls: 'w-2 h-2 rounded-full bg-slate-400 mt-0.5',                  active: true },
@@ -330,7 +331,9 @@
             try {
                 const res = await fetch('/api/status'); if (!res.ok) return;
                 const d = await res.json();
-                const s = STATUS_MAP[d.status] || STATUS_MAP.stopped;
+                const s = (d.status === 'running' && d.stalled)
+                    ? STATUS_MAP.stalled
+                    : (STATUS_MAP[d.status] || STATUS_MAP.stopped);
                 document.getElementById('status-text').innerText = s.text;
                 document.getElementById('status-text').className = s.txtCls;
                 document.getElementById('status-indicator').className = s.dotCls;

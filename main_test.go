@@ -870,3 +870,334 @@ func TestLogDownloadStartSuppress(t *testing.T) {
 	}
 	app.closeLogFile()
 }
+
+// --- issue #14：连接僵死超时、外部即时中断、429 冷却与停滞提示回归测试 ---
+
+// TestDoDownloadReadStallTimeout 回归：TCP 连接黑洞化（响应头/部分字节后永久静默）时，
+// doDownload 必须在 readStallTimeout 内主动断开并返回 errReadStall，不再永久阻塞。
+func TestDoDownloadReadStallTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("hello"))
+		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	app := &App{readStallTimeout: 150 * time.Millisecond}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+
+	start := time.Now()
+	n, err := app.doDownload(srv.URL)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, errReadStall) {
+		t.Fatalf("err = %v, want errReadStall", err)
+	}
+	if n != 5 {
+		t.Errorf("downloaded = %d, want 5", n)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("stall exit too slow: %v", elapsed)
+	}
+}
+
+// TestDoDownloadCancelOnToggleStop 回归：Read 阻塞期间点击停止，
+// handleToggle 必须通过 downloadCancel 立即唤醒阻塞中的 doDownload 并返回 errUserStop。
+func TestDoDownloadCancelOnToggleStop(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		close(entered)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	app := &App{
+		todayLogsDate:    "2026-12-12",
+		readStallTimeout: 10 * time.Second,
+		stats:            Stats{Daily: map[string]uint64{}, TodayDate: "2026-12-12"},
+	}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+	defer app.closeLogFile()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := app.doDownload(srv.URL)
+		done <- err
+	}()
+
+	<-entered
+	// 稍等片刻确保客户端已进入 resp.Body.Read
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	w := httptest.NewRecorder()
+	app.handleToggle(w, httptest.NewRequest("POST", "/api/toggle", nil))
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errUserStop) {
+			t.Fatalf("err = %v, want errUserStop", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("stop cancel took too long: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("doDownload did not unblock after handleToggle stop")
+	}
+}
+
+// TestDoDownloadCancelOnSlowSwitch 回归：Read 阻塞期间慢速判定器触发切源，
+// doDownload 必须立刻唤醒并返回 errSlowSwitch，不再卡在 Read 导致连打 1/3→2/3→3/3。
+func TestDoDownloadCancelOnSlowSwitch(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		close(entered)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	app := &App{readStallTimeout: 10 * time.Second}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := app.doDownload(srv.URL)
+		done <- err
+	}()
+
+	<-entered
+	time.Sleep(50 * time.Millisecond)
+
+	app.mu.Lock()
+	app.shouldSwitch.Store(true)
+	app.cancelDownloadLocked(errSlowSwitch)
+	app.mu.Unlock()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errSlowSwitch) {
+			t.Fatalf("err = %v, want errSlowSwitch", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("doDownload did not unblock on slow switch")
+	}
+}
+
+// TestDoDownloadStopThenRestartKeepsCause 回归：停止后极短时间内再次启动，
+// context.WithCancelCause 必须锁存原始 errUserStop，不把旧请求误判为下载失败。
+func TestDoDownloadStopThenRestartKeepsCause(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		close(entered)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	app := &App{readStallTimeout: 10 * time.Second}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := app.doDownload(srv.URL)
+		done <- err
+	}()
+
+	<-entered
+	time.Sleep(50 * time.Millisecond)
+
+	// 模拟停服后立刻重新启动（isRunning 恢复 true，shouldStop 恢复 false）
+	app.mu.Lock()
+	app.cancelDownloadLocked(errUserStop)
+	app.isRunning.Store(true)
+	app.shouldStop.Store(false)
+	app.mu.Unlock()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errUserStop) {
+			t.Fatalf("err = %v, want errUserStop even after immediate restart", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("doDownload did not exit")
+	}
+}
+
+// TestRecordReadStallEscalation 验证僵死分级策略：
+// 中途断流（downloaded>0）不标 failed 并清零计数；连续 3 次 0 字节僵死才标 failed。
+func TestRecordReadStallEscalation(t *testing.T) {
+	chdirTemp(t)
+	os.MkdirAll(dataDir, 0755)
+	os.MkdirAll(logsDir, 0755)
+
+	u := "http://example.test/big.bin"
+	app := &App{
+		todayLogsDate: "2026-12-12",
+		config:        Config{URLs: []URLEntry{{URL: u, Status: statusNormal}}},
+	}
+	defer app.closeLogFile()
+
+	// 连续 2 次 0 字节僵死：不标 failed
+	app.recordReadStallLocked(u, 0, errReadStall)
+	app.recordReadStallLocked(u, 0, errReadStall)
+	if app.config.URLs[0].Status != statusNormal {
+		t.Fatalf("after 2 zero-byte stalls status = %q, want normal", app.config.URLs[0].Status)
+	}
+
+	// 中途断流（downloaded > 0）：重置 0 字节计数，保持 normal
+	app.recordReadStallLocked(u, 1024*1024, errReadStall)
+	if app.zeroStallCounts[u] != 0 || app.config.URLs[0].Status != statusNormal {
+		t.Fatalf("mid-stream stall should reset count and stay normal: cnt=%d status=%q",
+			app.zeroStallCounts[u], app.config.URLs[0].Status)
+	}
+
+	// 连续 3 次 0 字节僵死：标 failed
+	for i := 0; i < maxZeroByteStalls; i++ {
+		app.recordReadStallLocked(u, 0, errReadStall)
+	}
+	if app.config.URLs[0].Status != statusFailed {
+		t.Fatalf("after %d zero-byte stalls status = %q, want failed", maxZeroByteStalls, app.config.URLs[0].Status)
+	}
+}
+
+// TestParseRetryAfterAndRateLimit429 验证 HTTP 429 识别、Retry-After 解析与源冷却选源逻辑
+func TestParseRetryAfterAndRateLimit429(t *testing.T) {
+	// Retry-After 解析边界
+	if got := parseRetryAfter(""); got != defaultRetryAfter {
+		t.Errorf("empty = %v, want %v", got, defaultRetryAfter)
+	}
+	if got := parseRetryAfter("120"); got != 120*time.Second {
+		t.Errorf("120s = %v, want 120s", got)
+	}
+	if got := parseRetryAfter("5"); got != minRetryAfter {
+		t.Errorf("5s should clamp to %v, got %v", minRetryAfter, got)
+	}
+	if got := parseRetryAfter("99999"); got != maxRetryAfter {
+		t.Errorf("99999s should clamp to %v, got %v", maxRetryAfter, got)
+	}
+	if got := parseRetryAfter("not-a-date"); got != defaultRetryAfter {
+		t.Errorf("invalid = %v, want %v", got, defaultRetryAfter)
+	}
+	futureDate := time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(futureDate); got < 100*time.Second || got > 130*time.Second {
+		t.Errorf("http-date = %v, want ~2m", got)
+	}
+
+	// doDownload 返回 rateLimitError
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	app := &App{}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+	_, err := app.doDownload(srv.URL)
+	var rlErr *rateLimitError
+	if !errors.As(err, &rlErr) || rlErr.retryAfter != 90*time.Second {
+		t.Fatalf("err = %v, want rateLimitError(90s)", err)
+	}
+
+	// 冷却期内 pickNextURL 跳过冷却源；全部冷却时 nextCooldownWait > 0
+	app.config.URLs = []URLEntry{
+		{URL: "http://a", Status: statusNormal},
+		{URL: "http://b", Status: statusNormal},
+	}
+	app.urlCooldown = map[string]time.Time{"http://a": time.Now().Add(time.Minute)}
+	for i := 0; i < 10; i++ {
+		if e := app.pickNextURL(false); e == nil || e.URL != "http://b" {
+			t.Fatalf("cooling http://a should be skipped, got %+v", e)
+		}
+	}
+	app.urlCooldown["http://b"] = time.Now().Add(2 * time.Minute)
+	if e := app.pickNextURL(false); e != nil {
+		t.Fatalf("all cooling should return nil, got %+v", e)
+	}
+	if wait := app.nextCooldownWait(); wait <= 0 || wait > time.Minute {
+		t.Errorf("nextCooldownWait = %v, want (0, 1m]", wait)
+	}
+	// 冷却过期后自动恢复可选
+	app.urlCooldown["http://a"] = time.Now().Add(-time.Second)
+	if e := app.pickNextURL(false); e == nil || e.URL != "http://a" {
+		t.Fatalf("expired cooldown should recover http://a, got %+v", e)
+	}
+}
+
+// TestHandleStatusStalledIndicator 验证 /api/status 的 stalled 停滞字段判断边界
+func TestHandleStatusStalledIndicator(t *testing.T) {
+	zeros := make([]float64, stallUIThreshold)
+
+	app := &App{
+		status:       "running",
+		currentURL:   "http://a",
+		speedHistory: append([]float64(nil), zeros...),
+	}
+	app.isRunning.Store(true)
+
+	checkStalled := func(want bool, desc string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		app.handleStatus(w, httptest.NewRequest("GET", "/api/status", nil))
+		var resp struct {
+			Status  string `json:"status"`
+			Stalled bool   `json:"stalled"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Stalled != want {
+			t.Errorf("%s: stalled = %v, want %v (status=%q)", desc, resp.Stalled, want, resp.Status)
+		}
+	}
+
+	checkStalled(true, "running 连续 15s 为 0")
+
+	// 末尾含空闲哨兵 -1（刚从休眠恢复，不满 15s）：不应判停滞
+	app.speedHistory[0] = -1
+	checkStalled(false, "含空闲哨兵 -1")
+
+	// 有正常流量：不应判停滞
+	app.speedHistory[0] = 0
+	app.speedHistory[len(app.speedHistory)-1] = 12.5
+	checkStalled(false, "存在非零流量")
+
+	// 休眠态全 0：不应判停滞
+	app.speedHistory = append([]float64(nil), zeros...)
+	app.status = "sleeping"
+	checkStalled(false, "sleeping 态")
+}
