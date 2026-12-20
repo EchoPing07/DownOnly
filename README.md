@@ -263,6 +263,13 @@ https://releases.ubuntu.com/...
 https://speed.cloudflare.com/__down?bytes=1000000000
 ```
 
+支持动态地址占位符（仅在 `path` / `query` 中展开，每次请求与探测自动重新生成，原始模板保留用于状态跟踪、冷却与日志聚合）：
+- `{timestamp}`：当前毫秒级 Unix 时间戳
+- `{uuid}`：随机 UUID v4
+- `{rand}`：16 位随机小写十六进制字符串
+
+例如：`https://example.com/shmfile/100?tag={uuid}`
+
 > **安全限制**：仅允许 HTTP/HTTPS 协议的公网地址，自动屏蔽内网/私有 IP，防止 SSRF 攻击。
 
 每个下载源在地址列表中显示四态标签：
