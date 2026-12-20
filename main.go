@@ -7,6 +7,7 @@ import (
 	crand "crypto/rand"
 	"crypto/tls"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -693,8 +694,8 @@ var userAgents = []string{
 }
 
 // compatTLSConfig 返回兼容旧版 TLS 1.2 RSA-GCM 套件的 TLS 配置：
-// 保留 Go 默认安全套件在列表前部（TLS 1.3 不受 CipherSuites 影响），仅在服务端不支持
-// ECDHE 时回退到静态 RSA AES-GCM（如广东电信测速节点 gz.10000gd.tech:12348）。
+// 在 Go 默认安全套件基础上加入静态 RSA AES-GCM（如广东电信测速节点 gz.10000gd.tech:12348）。
+// 注：crypto/tls 会忽略 CipherSuites 切片顺序并自行排序，且 TLS 1.3 套件不受此字段影响；
 // 始终保持证书校验开启。
 func compatTLSConfig() *tls.Config {
 	defaults := tls.CipherSuites()
@@ -715,9 +716,10 @@ func compatTLSConfig() *tls.Config {
 // downloadTransport 全局复用：http.Transport 持有的空闲连接随其自身生命周期管理，
 // 每次下载新建 Transport 会导致连接与 readLoop/writeLoop goroutine 累积泄漏
 // （修复前实测：高频小文件场景 100 秒内泄漏 239 对 goroutine，内存涨至 173 MB）。
+// 刻意不开启 ForceAttemptHTTP2，保持与历史版本一致的 HTTP/1.1：单流串行限速下载
+// 用不到多路复用，还可避免 HTTP/2 默认 4 MiB 单流用户态缓冲与帧开销。
 var downloadTransport = &http.Transport{
 	DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	ForceAttemptHTTP2:     true,
 	TLSClientConfig:       compatTLSConfig(),
 	TLSHandshakeTimeout:   10 * time.Second,
 	ResponseHeaderTimeout: 30 * time.Second,
@@ -1062,8 +1064,17 @@ func newUUIDv4() string {
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
-		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	var dst [36]byte
+	hex.Encode(dst[0:8], b[0:4])
+	dst[8] = '-'
+	hex.Encode(dst[9:13], b[4:6])
+	dst[13] = '-'
+	hex.Encode(dst[14:18], b[6:8])
+	dst[18] = '-'
+	hex.Encode(dst[19:23], b[8:10])
+	dst[23] = '-'
+	hex.Encode(dst[24:36], b[10:16])
+	return string(dst[:])
 }
 
 // newRandHex 生成 16 位随机小写十六进制字符串
@@ -1072,7 +1083,9 @@ func newRandHex() string {
 	if _, err := crand.Read(b[:]); err != nil {
 		for i := range b { b[i] = byte(rand.Intn(256)) }
 	}
-	return fmt.Sprintf("%x", b)
+	var dst [16]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
 }
 
 // expandURLPlaceholders 展开路径/查询串中的动态占位符
@@ -1096,8 +1109,17 @@ func resolveURL(rawURL string) string {
 	if !strings.ContainsRune(rawURL, '{') { return rawURL }
 	u, err := url.Parse(rawURL)
 	if err != nil { return rawURL }
-	u.Path = expandURLPlaceholders(u.Path)
-	if u.RawPath != "" { u.RawPath = expandURLPlaceholders(u.RawPath) }
+	if u.RawPath != "" {
+		// 只展开 RawPath 一次再反解回 Path，避免两边随机值不同导致 EscapedPath 丢弃 RawPath
+		if expanded := expandURLPlaceholders(u.RawPath); expanded != u.RawPath {
+			u.RawPath = expanded
+			if p, err := url.PathUnescape(expanded); err == nil {
+				u.Path = p
+			}
+		}
+	} else {
+		u.Path = expandURLPlaceholders(u.Path)
+	}
 	u.RawQuery = expandURLPlaceholders(u.RawQuery)
 	return u.String()
 }
@@ -1485,7 +1507,8 @@ func (app *App) handleTestURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 至多读取 1 字节即关闭，避免忽略 Range 的大文件接口（如 /shmfile/100）被整包读完导致超时误判失败
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1))
+	var probeBuf [1]byte
+	_, _ = resp.Body.Read(probeBuf[:])
 	resp.Body.Close()
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
 	app.applyTestResult(rawURL, ok)

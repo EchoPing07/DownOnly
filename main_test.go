@@ -1256,6 +1256,21 @@ func TestResolveURL(t *testing.T) {
 		t.Errorf("unexpected mixed URL: %q", mixed)
 	}
 
+	// RawPath 含百分号编码（如 %2F、%20）与动态占位符并存时，须保留原编码（Path/RawPath 共享同一展开结果）
+	encodedPath := resolveURL("https://example.com/a%2Fb/hello%20world/{rand}.bin")
+	if !strings.HasPrefix(encodedPath, "https://example.com/a%2Fb/hello%20world/") ||
+		!strings.HasSuffix(encodedPath, ".bin") ||
+		strings.Contains(encodedPath, "{rand}") {
+		t.Errorf("encoded RawPath lost or unexpanded: %q", encodedPath)
+	}
+	encodedRand := strings.TrimSuffix(
+		strings.TrimPrefix(encodedPath, "https://example.com/a%2Fb/hello%20world/"),
+		".bin",
+	)
+	if !randRe.MatchString(encodedRand) {
+		t.Errorf("invalid rand hex in encoded path: %q", encodedRand)
+	}
+
 	// SSRF 边界：host 中的占位符不被替换（net/url 亦拒绝含 '{' 的主机名，isAllowedURL 会直接拦截）
 	hostTpl := "http://{uuid}.example.com/file?tag={rand}"
 	if got := resolveURL(hostTpl); got != hostTpl {
@@ -1302,7 +1317,8 @@ func TestDoDownloadExpandsDynamicURL(t *testing.T) {
 	}
 }
 
-// TestCompatTLSConfig 验证兼容配置保留默认安全套件在前、追加静态 RSA-GCM 在后，且不跳过证书校验
+// TestCompatTLSConfig 验证兼容配置包含 Go 默认安全套件及静态 RSA-GCM 兼容套件，且不跳过证书校验
+// （注：crypto/tls 会忽略 CipherSuites 顺序，此处按集合校验成员而非依赖下标）
 func TestCompatTLSConfig(t *testing.T) {
 	cfg := compatTLSConfig()
 	if cfg.InsecureSkipVerify {
@@ -1311,17 +1327,30 @@ func TestCompatTLSConfig(t *testing.T) {
 	if cfg.MinVersion != tls.VersionTLS12 {
 		t.Errorf("MinVersion = %#x, want TLS 1.2 (%#x)", cfg.MinVersion, tls.VersionTLS12)
 	}
+	if downloadTransport.ForceAttemptHTTP2 {
+		t.Error("downloadTransport.ForceAttemptHTTP2 should remain false (HTTP/1.1)")
+	}
+	if !testTransport.ForceAttemptHTTP2 {
+		t.Error("testTransport.ForceAttemptHTTP2 should remain true (matches DefaultTransport)")
+	}
 	defaults := tls.CipherSuites()
-	if len(cfg.CipherSuites) != len(defaults)+2 {
-		t.Fatalf("len(CipherSuites) = %d, want %d", len(cfg.CipherSuites), len(defaults)+2)
+	want := make(map[uint16]bool, len(defaults)+2)
+	for _, d := range defaults {
+		want[d.ID] = true
 	}
-	for i, d := range defaults {
-		if cfg.CipherSuites[i] != d.ID {
-			t.Errorf("CipherSuites[%d] = %#x, want default %#x", i, cfg.CipherSuites[i], d.ID)
+	want[tls.TLS_RSA_WITH_AES_256_GCM_SHA384] = true
+	want[tls.TLS_RSA_WITH_AES_128_GCM_SHA256] = true
+
+	if len(cfg.CipherSuites) != len(want) {
+		t.Fatalf("len(CipherSuites) = %d, want %d", len(cfg.CipherSuites), len(want))
+	}
+	got := make(map[uint16]bool, len(cfg.CipherSuites))
+	for _, id := range cfg.CipherSuites {
+		got[id] = true
+	}
+	for id := range want {
+		if !got[id] {
+			t.Errorf("missing cipher suite %#x", id)
 		}
-	}
-	tail := cfg.CipherSuites[len(defaults):]
-	if tail[0] != tls.TLS_RSA_WITH_AES_256_GCM_SHA384 || tail[1] != tls.TLS_RSA_WITH_AES_128_GCM_SHA256 {
-		t.Errorf("unexpected fallback suites: %#x", tail)
 	}
 }
